@@ -276,7 +276,45 @@ function M.attach_write_hook(bufnr, filepath)
 	})
 end
 
---- Intercept command line :w, :write, :wq, :x for sudo-hooked buffers
+local single_buf_cmds = {
+	w = true,
+	wr = true,
+	write = true,
+	wq = true,
+	x = true,
+	xi = true,
+	xit = true,
+	exi = true,
+	exit = true,
+	up = true,
+	upd = true,
+	update = true,
+}
+
+local all_buf_cmds = {
+	wa = true,
+	wal = true,
+	wall = true,
+	wqa = true,
+	wqal = true,
+	wqall = true,
+	xa = true,
+	xal = true,
+	xall = true,
+}
+
+--- Check whether any loaded buffer has a sudo write hook attached
+---@return boolean
+local function has_any_sudo_hooked_buf()
+	for _, b in ipairs(vim.api.nvim_list_bufs()) do
+		if vim.api.nvim_buf_is_loaded(b) and vim.b[b] and vim.b[b].sudo_hooked then
+			return true
+		end
+	end
+	return false
+end
+
+--- Intercept command line :w, :write, :wq, :wqa, :wa, :x, :xa, etc. for sudo-hooked buffers
 --- Rewrites them to include '!' so Vim bypasses disk read-only checks and delegates to BufWriteCmd
 local function setup_cmdline_rewrite()
 	vim.api.nvim_create_autocmd("CmdlineLeave", {
@@ -285,8 +323,7 @@ local function setup_cmdline_rewrite()
 			if vim.fn.getcmdtype() ~= ":" then
 				return
 			end
-			local bufnr = vim.api.nvim_get_current_buf()
-			if not vim.b[bufnr] or not vim.b[bufnr].sudo_hooked then
+			if vim.v.event and vim.v.event.abort then
 				return
 			end
 
@@ -297,19 +334,18 @@ local function setup_cmdline_rewrite()
 				return
 			end
 
-			local rest = trimmed:sub(#first_word + 1)
-			local rewrite_map = {
-				["w"] = "w!",
-				["write"] = "write!",
-				["wq"] = "wq!",
-				["x"] = "x!",
-				["up"] = "up!",
-				["update"] = "update!",
-			}
+			local should_rewrite = false
+			if single_buf_cmds[first_word] then
+				local bufnr = vim.api.nvim_get_current_buf()
+				should_rewrite = vim.b[bufnr] and vim.b[bufnr].sudo_hooked == true
+			elseif all_buf_cmds[first_word] then
+				should_rewrite = has_any_sudo_hooked_buf()
+			end
 
-			if rewrite_map[first_word] then
+			if should_rewrite then
+				local rest = trimmed:sub(#first_word + 1)
 				local lead_space = cmd:match("^(%s*)")
-				vim.fn.setcmdline(lead_space .. rewrite_map[first_word] .. rest)
+				vim.fn.setcmdline(lead_space .. first_word .. "!" .. rest)
 			end
 		end,
 	})
