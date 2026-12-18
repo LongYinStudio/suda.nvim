@@ -40,15 +40,32 @@ function M.is_readable(filepath)
 	return vim.fn.filereadable(filepath) == 1
 end
 
---- Check if file exists on disk
+--- Inspect path type on disk without privilege elevation
+---@param filepath string
+---@return "file"|"directory"|"missing"|"inaccessible"
+local function inspect_path(filepath)
+	if filepath == nil or filepath == "" then
+		return "missing"
+	end
+	filepath = vim.fn.expand(filepath)
+	local stat, _, err_name = vim.uv.fs_stat(filepath)
+	if stat then
+		if stat.type == "directory" then
+			return "directory"
+		end
+		return "file"
+	end
+	if err_name == "EACCES" or err_name == "EPERM" then
+		return "inaccessible"
+	end
+	return "missing"
+end
+
+--- Check if file exists on disk (excludes directories)
 ---@param filepath string
 ---@return boolean
 function M.exists(filepath)
-	if filepath == nil or filepath == "" then
-		return false
-	end
-	filepath = vim.fn.expand(filepath)
-	return vim.uv.fs_stat(filepath) ~= nil
+	return inspect_path(filepath) == "file"
 end
 
 --- Ensure privilege elevation validity synchronously.
@@ -179,7 +196,12 @@ end
 function M.read(filepath, bufnr)
 	local opts = config.options
 	bufnr = bufnr or vim.api.nvim_get_current_buf()
-	filepath = (filepath and filepath ~= "") and filepath or vim.api.nvim_buf_get_name(bufnr)
+	if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].sudo_reading then
+		return false
+	end
+
+	local buf_name = vim.api.nvim_buf_get_name(bufnr)
+	filepath = (filepath and filepath ~= "") and filepath or buf_name
 
 	if filepath == "" then
 		vim.notify("E32: No file name", vim.log.levels.ERROR, { title = "suda.nvim" })
@@ -194,8 +216,9 @@ function M.read(filepath, bufnr)
 
 	local res = vim.system({ opts.cmd, "cat", filepath }, {}):wait()
 	if res.code == 0 then
+		local has_trailing_newline = res.stdout:sub(-1) == "\n"
 		local lines = vim.split(res.stdout, "\n", { plain = true })
-		if #lines > 0 and lines[#lines] == "" then
+		if (res.stdout == "" or has_trailing_newline) and #lines > 0 and lines[#lines] == "" then
 			table.remove(lines)
 		end
 
@@ -209,31 +232,71 @@ function M.read(filepath, bufnr)
 		end
 
 		if vim.api.nvim_buf_is_valid(bufnr) then
-			vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+			vim.b[bufnr].sudo_reading = true
+
+			local is_empty_initial = not vim.b[bufnr].sudo_elevated
+				and not vim.bo[bufnr].modified
+				and vim.api.nvim_buf_line_count(bufnr) == 1
+				and vim.api.nvim_buf_get_lines(bufnr, 0, 1, false)[1] == ""
+
+			-- Unlock readonly before modifying buffer lines to avoid W10 warning
+			vim.bo[bufnr].readonly = false
+			if is_empty_initial then
+				local ul = vim.bo[bufnr].undolevels
+				vim.bo[bufnr].undolevels = -1
+				vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+				vim.bo[bufnr].undolevels = ul
+			else
+				vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, lines)
+			end
+
 			vim.bo[bufnr].modified = false
 			vim.bo[bufnr].readonly = false
 			vim.bo[bufnr].fileformat = has_cr and "dos" or "unix"
+			if res.stdout ~= "" then
+				vim.bo[bufnr].endofline = has_trailing_newline
+			end
 			vim.b[bufnr].sudo_elevated = true
 
-			-- Trigger filetype detection and buffer read event
-			vim.api.nvim_buf_call(bufnr, function()
-				vim.cmd("filetype detect")
+			local is_same_file = buf_name ~= "" and vim.fn.fnamemodify(buf_name, ":p") == filepath
+			if is_same_file then
+				vim.b[bufnr].sudo_checked_file = filepath
+				local kind = inspect_path(filepath)
+				if (kind == "file" and not M.is_readable(filepath)) or kind == "inaccessible" then
+					M.attach_read_hook(bufnr, filepath)
+				end
+				if kind == "inaccessible" or not M.is_writable(filepath) then
+					M.attach_write_hook(bufnr, filepath)
+				end
+			end
+
+			-- Trigger filetype detection and buffer read event safely without recursion
+			local ok, err = pcall(function()
+				vim.api.nvim_buf_call(bufnr, function()
+					vim.cmd("filetype detect")
+				end)
+				vim.api.nvim_exec_autocmds("BufReadPost", { buffer = bufnr, modeline = true })
 			end)
-			vim.api.nvim_exec_autocmds("BufReadPost", { buffer = bufnr, modeline = true })
-
-			-- Ensure this buffer can also be saved with sudo later
-			M.attach_write_hook(bufnr, filepath)
+			if vim.api.nvim_buf_is_valid(bufnr) then
+				vim.b[bufnr].sudo_reading = false
+			end
+			if not ok then
+				vim.notify("Error in BufReadPost: " .. tostring(err), vim.log.levels.WARN, { title = "suda.nvim" })
+			end
 		end
 
+		-- Clear any leftover prompt or [Permission Denied] message on the commandline area
+		clear_cmdline()
 		if not opts.silent then
-			vim.notify(
-				string.format('"%s" read with %s', filepath, opts.cmd),
-				vim.log.levels.INFO,
-				{ title = "suda.nvim" }
-			)
+			local msg = string.format('"%s" read with %s', filepath, opts.cmd)
+			if vim.v.vim_did_enter == 0 then
+				vim.schedule(function()
+					vim.notify(msg, vim.log.levels.INFO, { title = "suda.nvim" })
+				end)
+			else
+				vim.notify(msg, vim.log.levels.INFO, { title = "suda.nvim" })
+			end
 		end
-		-- Clear any leftover prompt on the commandline area
-		vim.schedule(clear_cmdline)
 		return true
 	else
 		local err = (res.stderr and res.stderr ~= "") and res.stderr or ("Exit code " .. tostring(res.code))
@@ -244,6 +307,73 @@ function M.read(filepath, bufnr)
 		)
 		return false
 	end
+end
+
+--- Handle reading (or initializing a new file inside an inaccessible directory) via sudo
+---@param filepath string
+---@param bufnr number
+---@return boolean
+local function read_or_init_inaccessible(filepath, bufnr)
+	local opts = config.options
+	filepath = vim.fn.fnamemodify(filepath, ":p")
+	local kind = inspect_path(filepath)
+
+	if kind == "inaccessible" then
+		if not M.ensure_auth() then
+			if opts.auto_save and vim.api.nvim_buf_is_valid(bufnr) then
+				M.attach_write_hook(bufnr, filepath)
+			end
+			return false
+		end
+
+		if vim.system({ opts.cmd, "test", "-d", filepath }, {}):wait().code == 0 then
+			return false
+		end
+
+		if vim.system({ opts.cmd, "test", "-e", filepath }, {}):wait().code ~= 0 then
+			if vim.api.nvim_buf_is_valid(bufnr) then
+				vim.b[bufnr].sudo_reading = true
+				vim.b[bufnr].sudo_checked_file = filepath
+				vim.bo[bufnr].readonly = false
+				vim.bo[bufnr].modified = false
+				if opts.auto_save then
+					M.attach_write_hook(bufnr, filepath)
+				end
+				pcall(function()
+					vim.api.nvim_buf_call(bufnr, function()
+						vim.cmd("filetype detect")
+					end)
+					vim.api.nvim_exec_autocmds("BufNewFile", { buffer = bufnr, modeline = false })
+				end)
+				if vim.api.nvim_buf_is_valid(bufnr) then
+					vim.b[bufnr].sudo_reading = false
+				end
+			end
+			clear_cmdline()
+			return true
+		end
+	end
+
+	return M.read(filepath, bufnr)
+end
+
+--- Attach read interception hook so opening or :e / :e! reloads unreadable buffers via sudo
+---@param bufnr number
+---@param filepath string
+function M.attach_read_hook(bufnr, filepath)
+	if vim.b[bufnr].sudo_read_hooked then
+		return
+	end
+	vim.b[bufnr].sudo_read_hooked = true
+
+	vim.api.nvim_create_autocmd("BufReadCmd", {
+		buffer = bufnr,
+		group = M.augroup,
+		callback = function(ev)
+			local target = (ev.file and ev.file ~= "") and ev.file or filepath
+			read_or_init_inaccessible(target, bufnr)
+		end,
+	})
 end
 
 --- Attach write interception hook for buffers that lack write permissions
@@ -353,8 +483,12 @@ end
 
 --- Scan buffer on open and configure auto elevation if needed
 ---@param bufnr number
-local function check_and_hook_buffer(bufnr)
+---@param event? string
+local function check_and_hook_buffer(bufnr, event)
 	if not vim.api.nvim_buf_is_valid(bufnr) then
+		return
+	end
+	if vim.b[bufnr].sudo_reading then
 		return
 	end
 	if vim.bo[bufnr].buftype ~= "" then
@@ -362,21 +496,69 @@ local function check_and_hook_buffer(bufnr)
 	end
 
 	local filepath = vim.api.nvim_buf_get_name(bufnr)
-	if filepath == "" then
+	if filepath == "" or filepath:match("^[%w+.-]+://") then
 		return
 	end
 
 	local opts = config.options
-
-	-- Check auto_read: unreadable file that exists on disk
-	if opts.auto_read and M.exists(filepath) and not M.is_readable(filepath) then
-		M.read(filepath, bufnr)
+	local fullpath = vim.fn.fnamemodify(filepath, ":p")
+	-- Pre-attach BufReadCmd on BufAdd before Neovim's readfile() runs,
+	-- avoiding [Permission Denied] and ensuring Lua vim.cmd("edit ...") callers
+	-- (e.g., Telescope, nvim-tree, mini.files) load unreadable files seamlessly.
+	if event == "BufAdd" then
+		if opts.auto_read then
+			local kind = inspect_path(fullpath)
+			if (kind == "file" and not M.is_readable(fullpath)) or kind == "inaccessible" then
+				M.attach_read_hook(bufnr, fullpath)
+			end
+		end
 		return
 	end
 
-	-- Check auto_save: un-writable file or un-writable directory for new file
-	if opts.auto_save and not M.is_writable(filepath) then
-		M.attach_write_hook(bufnr, filepath)
+	if event == "BufEnter" and vim.b[bufnr].sudo_checked_file == fullpath then
+		return
+	end
+	vim.b[bufnr].sudo_checked_file = fullpath
+
+	local kind = inspect_path(fullpath)
+
+	if kind == "directory" then
+		return
+	end
+
+	-- Unreadable existing file on disk (e.g. 0640 / 0600 root:root)
+	if kind == "file" then
+		if not M.is_readable(fullpath) then
+			if opts.auto_read then
+				M.attach_read_hook(bufnr, fullpath)
+				if opts.auto_save then
+					M.attach_write_hook(bufnr, fullpath)
+				end
+				M.read(fullpath, bufnr)
+			end
+			return
+		end
+
+		if opts.auto_save and not M.is_writable(fullpath) then
+			M.attach_write_hook(bufnr, fullpath)
+		end
+		return
+	end
+
+	-- Path inside an untraversable parent directory (e.g. 0700 /root/...)
+	if kind == "inaccessible" then
+		if opts.auto_read then
+			M.attach_read_hook(bufnr, fullpath)
+			read_or_init_inaccessible(fullpath, bufnr)
+		elseif opts.auto_save then
+			M.attach_write_hook(bufnr, fullpath)
+		end
+		return
+	end
+
+	-- New file in an unwritable directory (kind == "missing")
+	if opts.auto_save and not M.is_writable(fullpath) then
+		M.attach_write_hook(bufnr, fullpath)
 	end
 end
 
@@ -399,8 +581,14 @@ local function register_commands()
 		if target then
 			vim.cmd("edit " .. vim.fn.fnameescape(target))
 			local bufnr = vim.api.nvim_get_current_buf()
-			if not M.is_readable(target) then
-				M.read(target, bufnr)
+			local fullpath = vim.fn.fnamemodify(target, ":p")
+			if not vim.b[bufnr].sudo_elevated then
+				local kind = inspect_path(fullpath)
+				if (kind == "file" and not M.is_readable(fullpath)) or kind == "inaccessible" then
+					read_or_init_inaccessible(fullpath, bufnr)
+				elseif kind ~= "directory" and not M.is_writable(fullpath) then
+					M.attach_write_hook(bufnr, fullpath)
+				end
 			end
 		else
 			M.read()
@@ -436,6 +624,9 @@ end
 --- Setup suda.nvim
 ---@param opts? SudaConfig
 function M.setup(opts)
+	M._setup_called = true
+	vim.g.loaded_suda = 1
+
 	config.setup(opts)
 	local options = config.options
 
@@ -445,19 +636,21 @@ function M.setup(opts)
 	-- Enable command line rewrite for native :w / :wq
 	setup_cmdline_rewrite()
 
-	-- Autocmds for auto-detecting files requiring sudo
+	-- Autocmds for auto-detecting files requiring sudo.
+	-- Note: Neovim does NOT fire BufReadPre/BufReadPost/BufNewFile when opening
+	-- an existing unreadable file ([Permission Denied]), only BufEnter.
 	if options.auto_save or options.auto_read then
-		vim.api.nvim_create_autocmd({ "BufReadPost", "BufNewFile" }, {
+		vim.api.nvim_create_autocmd({ "BufAdd", "BufReadPost", "BufNewFile", "BufEnter" }, {
 			group = M.augroup,
 			callback = function(ev)
-				check_and_hook_buffer(ev.buf)
+				check_and_hook_buffer(ev.buf, ev.event)
 			end,
 		})
 
 		-- Scan any already loaded buffers (e.g., opened via CLI args on startup)
 		for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
 			if vim.api.nvim_buf_is_loaded(bufnr) then
-				check_and_hook_buffer(bufnr)
+				check_and_hook_buffer(bufnr, "BufEnter")
 			end
 		end
 	end
